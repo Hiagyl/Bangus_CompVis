@@ -5,6 +5,7 @@ What it fixes
   2. Bad masks: if YOLO returns a block (a whole photo / cutting board / person)
      instead of a fish, the mask is cleaned up by colour, or rejected.
   3. Head/tail: the head is the thick end of the mask, not "whatever is on the left".
+  4. NEW: dark / dim frames are brightened (gamma + CLAHE) before detection.
 
 Use it:
     from bangus_detect import AsyncYolo, orient_pose
@@ -17,6 +18,24 @@ import cv2
 import numpy as np
 
 SMALL = 256  # width used for the cheap shape checks
+
+
+# ---------- NEW: dark-frame enhancement ---------------------------------
+
+def enhance(frame, target=115, clip=2.5):
+    """Lift dim frames (gamma) and boost local contrast (CLAHE) on lightness only.
+    Output has the same size as the input, so polygon coordinates still line up.
+    Bright frames are left almost untouched (only a mild CLAHE)."""
+    lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
+    l = lab[..., 0]
+    mean = max(float(l.mean()), 1.0)
+    if mean < target:
+        g = float(np.clip(np.log(target / 255) / np.log(mean / 255), 0.4, 1.0))
+        lut = (255 * (np.arange(256) / 255) ** g).astype(np.uint8)
+        l = cv2.LUT(l, lut)
+    l = cv2.createCLAHE(clipLimit=clip, tileGridSize=(8, 8)).apply(l)
+    lab[..., 0] = l
+    return cv2.cvtColor(lab, cv2.COLOR_LAB2BGR)
 
 
 # ---------- shape checks ------------------------------------------------
@@ -36,10 +55,11 @@ def shape_stats(mask):
             area / max(hull, 1))
 
 
-def refine_blocky(small, mask, k=3):
+def refine_blocky(small, mask, k=4):
     """The mask covers a board/photo AND the fish. Split its pixels into colour
     groups and drop the groups that own the mask's edge (the board).
-    Returns a 0/1 mask of what is left, or None."""
+    Returns a 0/1 mask of what is left, or None.
+    (k is 4 now: more groups keep a dark tail apart from a dark background.)"""
     ys, xs = np.nonzero(mask)
     if len(ys) < 300:
         return None
@@ -100,10 +120,13 @@ def orient_pose(pose, prev=None):
 
 class AsyncYolo:
     """Same call as YoloDetector: detector(frame) -> (polygon, confidence).
-    It returns instantly with the newest finished result (at most a frame or two old)."""
+    It returns instantly with the newest finished result (at most a frame or two old).
 
-    def __init__(self, weights, conf=.4, imgsz=416, classes=None, device=None,
-                 hold=.3, min_aspect=2.0, max_rect=.86, min_hits=4):
+    Changed defaults for dark scenes: conf .25 (was .4), imgsz 640 (was 416),
+    min_aspect 1.8 (was 2.0), max_rect .90 (was .86), enhance=True."""
+
+    def __init__(self, weights, conf=.25, imgsz=640, classes=None, device=None,
+                 hold=.3, min_aspect=1.8, max_rect=.90, min_hits=4, enhance=True):
         try:
             from ultralytics import YOLO, YOLOE
         except ImportError:
@@ -121,6 +144,7 @@ class AsyncYolo:
         self.conf, self.imgsz, self.classes, self.device = conf, imgsz, classes, device
         self.hold, self.min_aspect, self.max_rect = hold, min_aspect, max_rect
         self.min_hits, self._hits = min_hits, 0   # detections in a row before we believe it
+        self.enhance = enhance
         self.last_ms = 0.0
 
         self._lock = threading.Lock()
@@ -163,6 +187,8 @@ class AsyncYolo:
                     self._result, self._hits = (None, 0.0), 0
 
     def _detect(self, frame):
+        if self.enhance:
+            frame = enhance(frame)           # same size, so polygons still fit the original
         r = self.model.predict(frame, conf=self.conf, imgsz=self.imgsz,
                                classes=self.classes, device=self.device, verbose=False)[0]
         if r.masks is None or len(r.masks.xy) == 0:
