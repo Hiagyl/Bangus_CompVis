@@ -1,0 +1,10 @@
+# YOLO segmentation dataset. Folder layout (images and labels side by side):
+#   datasets/bangus/images/{train,val,test}/*.jpg
+#   datasets/bangus/labels/{train,val,test}/*.txt   (class x1 y1 x2 y2 ... normalised polygon)
+# Split by fish: every photo of one fish goes in the same folder.
+path: datasets/bangus
+train: images/train
+val: images/val
+test: images/test
+names:
+  0: bangus

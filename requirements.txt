@@ -1,0 +1,3 @@
+numpy
+opencv-python
+ultralytics>=8.3
