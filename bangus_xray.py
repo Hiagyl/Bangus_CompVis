@@ -8,10 +8,13 @@
     python bangus_xray.py --model runs/segment/bangus/weights/best.pt   use the trained bangus detector
 
 The anatomy is an illustration, not a real scan of the fish.
+Needs bangus_detect.py next to this file when --model is used.
 """
 import argparse, functools, os, time
 import cv2
 import numpy as np
+
+from bangus_detect import AsyncYolo, orient_pose   # CHANGED: threaded detector + head/tail logic
 
 N = 32  # how many slices we cut the fish into
 
@@ -71,7 +74,8 @@ def demo_frame(t, W, H):
 # ---------- finding the fish -------------------------------------------
 
 class YoloDetector:
-    """Finds the bangus with a YOLO segmentation model trained on bangus photos.
+    """Plain (blocking) YOLO finder. No longer used by main(): AsyncYolo from
+    bangus_detect.py replaces it. Kept here as a simple reference/fallback.
 
     Returns the outline of the best fish as a polygon (pixels of the frame it
     was given) and the model's confidence. Needs: pip install ultralytics
@@ -111,6 +115,11 @@ class Tracker:
         self.detector = detector  # None = old colour method (baseline B0)
         self.calib = None    # picture of the empty table (optional)
         self.pose = None     # last result: N+2 rows of (x, y, half width)
+        self.shade = 0.0     # brightness difference between the two sides of the fish
+        self.belly_up = False
+        self.belly_model = None   # optional BellySide classifier (--belly)
+        self.belly_p = .5         # smoothed chance that the belly is up (head-first view)
+        self._n = 0
         self.quality = 0.0   # 0..1: detector confidence (yolo) or outline solidity (colour)
 
     def find(self, frame, thr):
@@ -128,6 +137,14 @@ class Tracker:
                 return None, None
             on = np.zeros((sh, sw), np.uint8)
             cv2.fillPoly(on, [np.round(poly * (sw / w)).astype(np.int32)], 1)
+            # empty-scene check (press B): a real fish must differ from the empty picture
+            if self.calib is not None and self.calib.shape == small.shape and on.any():
+                diff = small.astype(np.float32) - self.calib
+                diff -= np.median(diff.reshape(-1, 3), 0)      # ignore auto-exposure shifts
+                changed = np.linalg.norm(diff, axis=2) > max(15, thr * .5)
+                if changed[on > 0].mean() < .5:
+                    self.pose = None
+                    return None, None
         else:
             # background colour = median colour of the image border
             if self.calib is not None and self.calib.shape == small.shape:
@@ -189,21 +206,50 @@ class Tracker:
         pose = np.stack([(cx + uu * co - cc * si) * sc,
                          (cy + uu * si + cc * co) * sc, hh * sc], 1)
 
-        if pose[0, 0] > pose[-1, 0]:  # head on the left by default
-            pose = pose[::-1]
+        # CHANGED: head = the thick end of the body (was: "head on the left")
+        pose = orient_pose(pose, self.pose)
+        # did the head and tail change places? then start fresh, don't blend
+        turned = (self.pose is not None and
+                  np.dot(pose[-1, :2] - pose[0, :2], self.pose[-1, :2] - self.pose[0, :2]) < 0)
+        if turned:
+            self.pose = None
+        self.find_belly(small, pose, w / sw)
+        if self.belly_model is not None:          # learned belly side beats the brightness guess
+            self._n += 1
+            if self.pose is None or self._n % 3 == 0:     # every 3rd frame is enough
+                p = self.belly_model(frame, pose)
+                self.belly_p = p if self.pose is None else .7 * self.belly_p + .3 * p
+            if self.belly_p > .6:
+                self.belly_up = True
+            elif self.belly_p < .4:
+                self.belly_up = False
         if self.pose is not None:
-            swap = np.hypot(*(pose[-1, :2] - self.pose[0, :2]))
-            keep = np.hypot(*(pose[0, :2] - self.pose[0, :2]))
-            if swap < keep:
-                pose = pose[::-1]     # stop head/tail from swapping
-                keep = swap
-            dist = keep / (w / 960)
+            dist = np.hypot(*(pose[0, :2] - self.pose[0, :2])) / (w / 960)
             if dist < 200:            # smooth small jitter, follow fast moves
                 pose = self.pose + (pose - self.pose) * min(1, .35 + dist / 30)
         self.pose = pose
 
         mask = cv2.resize(fill, (w, h), interpolation=cv2.INTER_LINEAR)
         return pose, cv2.GaussianBlur(mask, (0, 0), 1.5 * sc)
+
+    def find_belly(self, small, pose, sc):
+        """A bangus has a dark back and a silver belly: the brighter side is the belly."""
+        gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+        u, v = np.meshgrid(np.linspace(.2, .7, 30), np.linspace(.25, .75, 6))
+
+        def brightness(sign):
+            xy = np.round(warp(pose, np.stack([u.ravel(), sign * v.ravel()], 1)) / sc).astype(int)
+            xy = np.clip(xy, 0, [gray.shape[1] - 1, gray.shape[0] - 1])
+            return float(np.median(gray[xy[:, 1], xy[:, 0]]))
+
+        diff = brightness(1) - brightness(-1)
+        if self.pose is None:     # new fish: if unsure, assume the belly is downwards
+            self.shade = diff
+            self.belly_up = bool(pose[-1, 0] < pose[0, 0])
+        else:
+            self.shade = .7 * self.shade + .3 * diff
+        if abs(self.shade) > 6:   # only change when the difference is clear
+            self.belly_up = self.shade < 0
 
 
 def warp(pose, uv, flip=False):
@@ -217,8 +263,7 @@ def warp(pose, uv, flip=False):
     # which way the body points here, and the normal (sideways) direction
     d = pose[np.minimum(n - 1, i + 3), :2] - pose[np.maximum(0, i - 2), :2]
     d = d / np.maximum(np.hypot(*d.T), 1e-6)[:, None]
-    nrm = np.stack([-d[:, 1], d[:, 0]], 1)
-    nrm[nrm[:, 1] < 0] *= -1  # always point down the image
+    nrm = np.stack([-d[:, 1], d[:, 0]], 1)    # one fixed side; flip picks the other
     if flip:
         nrm = -nrm
     centre = a[:, :2] + (b[:, :2] - a[:, :2]) * f
@@ -749,9 +794,11 @@ def main():
                     help="pixels per cm (at --width) to show real sizes")
     ap.add_argument("--model", help="YOLO segmentation weights (.pt) trained on bangus; "
                     "without it the old colour method is used")
-    ap.add_argument("--conf", type=float, default=.4, help="detector confidence threshold")
-    ap.add_argument("--imgsz", type=int, default=640, help="detector input size")
+    ap.add_argument("--conf", type=float, default=.6, help="detector confidence threshold")
+    ap.add_argument("--imgsz", type=int, default=416,   # CHANGED: 640 -> 416, faster on CPU
+                    help="detector input size (smaller = faster)")
     ap.add_argument("--device", help="detector device, e.g. cpu, 0, mps")
+    ap.add_argument("--belly", help="belly-side classifier weights from belly_side.py train")
     args = ap.parse_args()
     if args.list_cameras:
         for i in range(6):
@@ -767,9 +814,13 @@ def main():
         return
 
     cap = open_source(args)
-    detector = (YoloDetector(args.model, args.conf, args.imgsz, device=args.device)
+    # CHANGED: threaded detector with mask clean-up (bangus_detect.py)
+    detector = (AsyncYolo(args.model, args.conf, args.imgsz, device=args.device)
                 if args.model else None)
     tracker = Tracker(detector)
+    if args.belly:
+        from belly_side import BellySide
+        tracker.belly_model = BellySide(args.belly)
     o = dict(labels=True, scan=False, look=args.look, strength=.9, darken=.45,
              flip_belly=False, on={layer: True for layer, *_ in LAYERS})
     o["on"]["scales"] = o["on"]["muscle"] = False   # off at first, to keep it clean
@@ -818,13 +869,14 @@ def main():
             H, W = frame.shape[:2]
             if pose is None:
                 out = cv2.convertScaleAbs(frame, alpha=1 - o["darken"])
-                msg = "No fish found. Use a plain dark background or change Sensitivity."
+                msg = "No fish found. Tip: remove the fish and press B to learn the empty scene."
                 cv2.putText(out, msg, (20, 34), FONT, .6 * W / 960,
                             (120, 210, 255), 1, cv2.LINE_AA)
                 show = dict(length="--", depth="--", ratio="--", tilt="--", track="--")
             else:
                 pose = pose[::-1] if flip_head else pose
-                out = render(frame, pose, mask, o, t)
+                side_flip = tracker.belly_up ^ flip_head ^ o["flip_belly"]
+                out = render(frame, pose, mask, dict(o, flip_belly=side_flip), t)
                 show = measure(pose, tracker.quality, args.px_per_cm)
 
             shown += 1

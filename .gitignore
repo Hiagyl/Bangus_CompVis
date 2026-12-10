@@ -3,3 +3,9 @@ __pycache__/
 datasets/
 runs/
 *.cache
+
+bg_train/
+bg_test/
+
+mobileclip_blt.ts
+weights/bangus_seg_v2.pt
